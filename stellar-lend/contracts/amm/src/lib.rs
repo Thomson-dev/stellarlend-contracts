@@ -22,7 +22,7 @@ mod mint_shares_proptest;
 #[cfg(test)]
 mod sqrt_precision_test;
 
-use soroban_sdk::{contract, contractimpl, Address, Bytes, Env, Symbol, Vec};
+use soroban_sdk::{contract, contracterror, contractimpl, Address, Bytes, Env, Symbol, Vec};
 
 pub struct FeeTier {
     pub min_reserve: u128,
@@ -457,11 +457,17 @@ impl AmmContract {
     /// matching `repay_flash_swap` can enforce
     /// `(reserve_a + amount_in) * reserve_b_after_debit  >=  k_before`.
     ///
-    /// The caller's address is recorded as the **initiator** so that only
-    /// the same address may call [`repay_flash_swap`](AmmContract::repay_flash_swap).
-    /// This prevents a third party from observing an in-flight flash swap
-    /// and calling `repay_flash_swap` (or otherwise interfering) within
-    /// the same transaction.
+    /// `caller` is the authenticated initiator, verified via
+    /// `caller.require_auth()` and recorded as the **initiator** so that
+    /// only the same address may call
+    /// [`repay_flash_swap`](AmmContract::repay_flash_swap). This prevents
+    /// a third party from observing an in-flight flash swap and calling
+    /// `repay_flash_swap` (or otherwise interfering) within the same
+    /// transaction.
+    ///
+    /// Note: `caller` must be passed explicitly rather than derived from
+    /// `env.current_contract_address()`, which always resolves to this
+    /// contract's own address regardless of who invoked the entrypoint.
     ///
     /// Soroban 25.3.1 does not allow a contract to invoke itself from
     /// inside a callback (`Contract re-entry is not allowed`), so this
@@ -484,6 +490,10 @@ impl AmmContract {
     /// `flash_swap_a_for_b` — is rejected with `ReentrantFlashSwap`.
     ///
     /// # Arguments
+    /// * `caller`     — the flash-swap initiator; must authorize via
+    ///                  `require_auth()`.  Recorded so the matching
+    ///                  `repay_flash_swap` can be restricted to this
+    ///                  same address.
     /// * `amount_out` — units of asset B to optimistically debit.  Must
     ///                  satisfy `0 < amount_out < reserve_b`.
     /// * `params`     — opaque user payload, kept for forward-compatibility
@@ -508,11 +518,17 @@ impl AmmContract {
     /// - `"Insufficient reserves: amount_out would drain reserve_b"` — `amount_out ≥ reserve_b`.
     ///
     /// See: [FLASH_SWAP_PROTOCOL.md §Call Sequence](../FLASH_SWAP_PROTOCOL.md)
-    pub fn flash_swap_a_for_b(env: Env, amount_out: i128, params: Bytes) -> Result<i128, AmmPoolError> {
+    pub fn flash_swap_a_for_b(
+        env: Env,
+        caller: Address,
+        amount_out: i128,
+        params: Bytes,
+    ) -> Result<i128, AmmPoolError> {
         // `params` is reserved for a future callback variant.  Bound to
         // a local so the parameter is used (no dead-binding lint).
         let _ = params;
 
+        caller.require_auth();
         Self::assert_no_active_flash_swap(&env)?;
 
         if amount_out <= 0 {
@@ -542,7 +558,7 @@ impl AmmContract {
         // Record the initiator so only this address may repay.
         env.storage()
             .instance()
-            .set(&KEY_FLASH_INITIATOR, &env.current_contract_address());
+            .set(&KEY_FLASH_INITIATOR, &caller);
 
         Ok(amount_out)
     }
@@ -570,6 +586,9 @@ impl AmmContract {
     /// computed by [`inverse_swap_in`].
     ///
     /// # Arguments
+    /// * `caller`    — the address repaying the flash swap; must match the
+    ///                 initiator recorded by `flash_swap_a_for_b` and must
+    ///                 authorize via `require_auth()`.
     /// * `amount_in` — units of asset A being repaid.  Must be `> 0`.
     ///
     /// # Panics
@@ -580,7 +599,7 @@ impl AmmContract {
     ///   Soroban then rolls back all storage changes, including the Op-1 debit.
     ///
     /// See: [FLASH_SWAP_PROTOCOL.md §Verify-K Repay Invariant](../FLASH_SWAP_PROTOCOL.md)
-    pub fn repay_flash_swap(env: Env, amount_in: i128) -> Result<(), AmmPoolError> {
+    pub fn repay_flash_swap(env: Env, caller: Address, amount_in: i128) -> Result<(), AmmPoolError> {
         if amount_in <= 0 {
             return Err(AmmPoolError::NonPositiveAmount);
         }
@@ -602,12 +621,11 @@ impl AmmContract {
             .instance()
             .get(&KEY_FLASH_INITIATOR)
             .ok_or(AmmPoolError::InvariantViolation)?;
-        let caller = env.current_contract_address();
         if caller != initiator {
             return Err(AmmPoolError::UnauthorizedCaller);
         }
-        // Require explicit authorization from the initiator.
-        initiator.require_auth();
+        // Require explicit authorization from the caller (== initiator).
+        caller.require_auth();
 
         let ra: i128 = env.storage().persistent().get(&KEY_RES_A).unwrap_or(0);
         let rb: i128 = env.storage().persistent().get(&KEY_RES_B).unwrap_or(0);
